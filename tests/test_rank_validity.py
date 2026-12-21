@@ -17,6 +17,7 @@ import pytest
 from dlens.tools._rank_validity import (
     _average_ranks,
     evaluate_ranking,
+    judge_ranks,
     kendall_tau_b,
     paired_bootstrap_ci,
     precision_at_k,
@@ -155,11 +156,28 @@ def test_bootstrap_returns_none_when_too_small_or_mostly_undefined():
     assert paired_bootstrap_ci([1, 2, 3, 4], [1, 2, 3, 4]) is None  # n < 5
     assert paired_bootstrap_ci([1, 2, 3, 4], [1, 2, 3, 4], min_n=2) is not None
     assert paired_bootstrap_ci([1] * 6, list(range(6))) is None  # always undefined
+    assert paired_bootstrap_ci([1] * 6, list(range(6)), min_valid_frac=0.0) is None
     assert paired_bootstrap_ci([0] * 7 + [1], list(range(8)), n_boot=300, min_valid_frac=0.9) is None
+    assert paired_bootstrap_ci(X10, Y10, n_boot=50, min_valid_frac=0) is not None
+    assert paired_bootstrap_ci(X10, Y10, n_boot=50, min_valid_frac=1) is not None
 
 
-@pytest.mark.parametrize("kwargs", [{"n_boot": 0}, {"n_boot": 1.5}, {"alpha": 0.0},
-                                    {"alpha": 1.0}, {"seed": "a"}])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"n_boot": 0},
+        {"n_boot": 1.5},
+        {"alpha": 0.0},
+        {"alpha": 1.0},
+        {"seed": "a"},
+        {"min_n": 0},
+        {"min_n": True},
+        {"min_valid_frac": -0.1},
+        {"min_valid_frac": 1.5},
+        {"min_valid_frac": float("nan")},
+        {"min_valid_frac": True},
+    ],
+)
 def test_bootstrap_rejects_bad_parameters(kwargs):
     with pytest.raises(ValueError):
         paired_bootstrap_ci(X10, Y10, **kwargs)
@@ -329,3 +347,54 @@ def test_evaluate_ranking_rejects_bad_arguments(args, kwargs):
 
 def test_evaluate_ranking_accepts_matching_ids():
     assert evaluate_ranking([1, 2, 3], [1, 2, 3], 1, 3, ids=["a", "b", "c"])["pool_complete"]
+
+
+# --------------------------------------------------------------------------- #
+# judge_ranks
+# --------------------------------------------------------------------------- #
+
+
+def _cands(*names):
+    return [{"name": n} for n in names]
+
+
+def test_judge_ranks_legacy_record():
+    search = {"proposed": _cands("a", "b", "c"), "judge_ranking": [2, 0, 1]}
+    assert judge_ranks(search) == {"a": 2, "b": 3, "c": 1}
+
+
+def test_judge_ranks_unranked_candidate_maps_to_none():
+    search = {"proposed": _cands("a", "b", "c"), "judge_ranking": [2, 0]}
+    assert judge_ranks(search) == {"a": 2, "b": None, "c": 1}
+
+
+def test_judge_ranks_skip_dropped_candidates():
+    # The judge saw [a, c, d]; index 1 is c, not b.
+    search = {"proposed": _cands("a", "b", "c", "d"), "dropped_unbuildable": ["b"],
+              "judge_ranking": [1, 2, 0]}
+    assert judge_ranks(search) == {"a": 3, "c": 1, "d": 2}
+
+
+def test_judge_ranks_read_round_one_record():
+    first = {"proposed": _cands("a", "a_dup", "b", "x"), "dropped_unbuildable": ["x"],
+             "dropped_duplicate": ["a_dup"], "judge_ranking": [1, 0]}
+    later = {"proposed": _cands("e"), "judge_ranking": [0]}
+    search = {"proposed": _cands("a", "a_dup", "b", "x", "e"), "judge_ranking": [1, 0],
+              "round_records": [first, later]}
+    assert judge_ranks(search) == {"a": 2, "b": 1}
+
+
+def test_judge_ranks_repeated_index_keeps_first_position():
+    search = {"proposed": _cands("a", "b", "c"), "judge_ranking": [1, 1, 0, 2]}
+    assert judge_ranks(search) == {"a": 2, "b": 1, "c": 3}
+
+
+@pytest.mark.parametrize("ranking", [[0, 3], [0, -1], [0, True], [0, 1.0]])
+def test_judge_ranks_reject_index_outside_judged_list(ranking):
+    with pytest.raises(ValueError, match="outside the 3 judged"):
+        judge_ranks({"proposed": _cands("a", "b", "c"), "judge_ranking": ranking})
+
+
+def test_judge_ranks_reject_duplicate_names():
+    with pytest.raises(ValueError, match="not unique"):
+        judge_ranks({"proposed": _cands("a", "a"), "judge_ranking": [0, 1]})

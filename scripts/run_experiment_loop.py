@@ -7,31 +7,29 @@ observe train-vs-val metrics -> decide ONE change -> retrain -> re-score.
 Usage:
     OPENAI_API_KEY=... uv run python scripts/run_experiment_loop.py \
         --data-root ~/data/model1 --train-dir train_small --model gpt-5.2
+
+For the offline planner, use --strategy random --planner-seed 42. The seed
+controls proposals only. Training still uses the real Torch backend. Random
+runs write experiment_loop_random.json and loop_runs_random/ by default.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import glob
 import json
 import os
 import time
 
-import numpy as np
-
 from dlens.agents._experiment_loop import ExperimentLoop
 from dlens.agents._experiment_planner import ExperimentPlanner, ReActPlannerStrategy
 from dlens.agents._models import OpenAIModel
-from dlens.schemas._downstream import DatasetRef
+from dlens.agents._random_planner import RandomSearchPlannerStrategy
+from dlens.agents._tree_planner import TreeSearchPlannerStrategy
 from dlens.schemas._model_design import ArchFamily, ArchitectureSpec, TrainingConfig
 from dlens.tools._torch_backends import TorchInferBackend, TorchTrainBackend
-
-
-def _ref(root: str, classes: list[str]) -> DatasetRef:
-    n = sum(len(glob.glob(os.path.join(root, f"{c}_*.npy"))) for c in classes)
-    sample = np.load(sorted(glob.glob(os.path.join(root, f"{classes[0]}_*.npy")))[0])
-    return DatasetRef(root=root, class_names=classes, image_shape=tuple(sample.shape), num_samples=n)
+from dlens.tools._training import build_dataset_ref as _ref
+from dlens.tools._training import require_distinct_dirs
 
 
 async def main() -> int:
@@ -40,15 +38,68 @@ async def main() -> int:
     p.add_argument("--train-dir", default="train_small", help="Subdir with the training subset.")
     p.add_argument("--val-dir", default="val")
     p.add_argument("--classes", default="no_sub,cdm,axion")
-    p.add_argument("--model", default="gpt-5.2")
+    p.add_argument("--strategy", choices=("react", "random", "tree"), default="react")
+    p.add_argument(
+        "--planner-seed", type=int,
+        help="Nonnegative seed for --strategy random or tree (default 0).",
+    )
+    p.add_argument(
+        "--tree-branching", type=int,
+        help="Children added per expanded node with --strategy tree (default 3).",
+    )
+    p.add_argument(
+        "--tree-max-depth", type=int,
+        help="Deepest level a node is expanded with --strategy tree (default 3).",
+    )
+    p.add_argument("--model", default="gpt-5.2", help="Ignored with --strategy random or tree.")
     p.add_argument("--max-iterations", type=int, default=4)
     p.add_argument("--epochs", type=int, default=12, help="Baseline epochs (iteration 0).")
     p.add_argument("--out-json", default=None)
+    p.add_argument(
+        "--planner-diagnostics",
+        action="store_true",
+        help="Enable opt-in diagnostic_summary context in ExperimentPlanner.",
+    )
+    p.add_argument(
+        "--shadow-planner",
+        action="store_true",
+        help=(
+            "Record an unapplied LLM recommendation at a pre-planner "
+            "guard stop. Makes at most one extra planner invocation "
+            "per run and may incur additional API costs."
+        ),
+    )
     args = p.parse_args()
+    random_search = args.strategy == "random"
+    tree_search = args.strategy == "tree"
+    if (random_search or tree_search) and args.planner_diagnostics:
+        p.error("--planner-diagnostics requires the ReAct planner")
+    if not (random_search or tree_search) and args.planner_seed is not None:
+        p.error("--planner-seed requires --strategy random or tree")
+    if not tree_search and (args.tree_branching is not None or args.tree_max_depth is not None):
+        p.error("--tree-branching and --tree-max-depth require --strategy tree")
+    if args.tree_branching is not None and args.tree_branching < 1:
+        p.error("--tree-branching must be at least 1")
+    if args.tree_max_depth is not None and args.tree_max_depth < 1:
+        p.error("--tree-max-depth must be at least 1")
+    if args.planner_seed is not None and args.planner_seed < 0:
+        p.error("--planner-seed must be nonnegative")
+    classes = [c.strip() for c in args.classes.split(",")]
+    if not all(classes) or len(set(classes)) != len(classes):
+        p.error("--classes must contain unique, nonempty class names")
 
-    classes = args.classes.split(",")
-    train_ref = _ref(os.path.join(args.data_root, args.train_dir), classes)
-    val_ref = _ref(os.path.join(args.data_root, args.val_dir), classes)
+    filename = {
+        "random": "experiment_loop_random.json",
+        "tree": "experiment_loop_tree.json",
+    }.get(args.strategy, "experiment_loop_trajectory.json")
+    out = args.out_json or os.path.join(args.data_root, filename)
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+
+    train_path = os.path.join(args.data_root, args.train_dir)
+    val_path = os.path.join(args.data_root, args.val_dir)
+    require_distinct_dirs(p, "--train-dir", train_path, "--val-dir", val_path)
+    train_ref = _ref(train_path, classes)
+    val_ref = _ref(val_path, classes)
 
     # Iteration-0 config: what overfit in the baseline run (no regularization).
     arch = ArchitectureSpec(
@@ -60,12 +111,33 @@ async def main() -> int:
         batch_size=32, epochs=args.epochs, weight_decay=1e-4, lr_scheduler="cosine",
     )
 
-    print(f"data: {train_ref.num_samples} train / {val_ref.num_samples} val "
-          f"({len(classes)} classes, {train_ref.image_shape}px) | planner: {args.model}")
+    if random_search:
+        seed = args.planner_seed or 0
+        strategy = RandomSearchPlannerStrategy(seed=seed)
+        label = f"random search (seed={seed})"
+    elif tree_search:
+        seed = args.planner_seed or 0
+        branching = args.tree_branching or 3
+        max_depth = args.tree_max_depth or 3
+        strategy = TreeSearchPlannerStrategy(seed=seed, branching=branching, max_depth=max_depth)
+        label = f"tree search (seed={seed}, branching={branching}, max depth={max_depth})"
+    else:
+        planner = ExperimentPlanner(
+            model=OpenAIModel(model_name=args.model),
+            include_diagnostics=args.planner_diagnostics,
+        )
+        strategy = ReActPlannerStrategy(planner)
+        label = args.model
 
+    print(f"data: {train_ref.num_samples} train / {val_ref.num_samples} val "
+          f"({len(classes)} classes, {train_ref.image_shape}px) | planner: {label}")
+
+    run_dir = {"random": "loop_runs_random", "tree": "loop_runs_tree"}.get(
+        args.strategy, "loop_runs"
+    )
     loop = ExperimentLoop(
-        strategy=ReActPlannerStrategy(ExperimentPlanner(model=OpenAIModel(model_name=args.model))),
-        train_backend=TorchTrainBackend(output_root=os.path.join(args.data_root, "loop_runs")),
+        strategy=strategy,
+        train_backend=TorchTrainBackend(output_root=os.path.join(args.data_root, run_dir)),
         infer_backend=TorchInferBackend(),
     )
     t0 = time.monotonic()
@@ -77,6 +149,7 @@ async def main() -> int:
         train_ref=train_ref, val_ref=val_ref,
         architecture=arch, training_config=cfg,
         max_iterations=args.max_iterations,
+        shadow_planner=args.shadow_planner,
     )
     wall = time.monotonic() - t0
 
@@ -86,8 +159,11 @@ async def main() -> int:
     print(f"{'it':>2} | {'change chosen':<38} | {'train':>6} | {'val':>6} | {'gap':>6} | {'auc':>6}")
     for run in state.runs:
         tr_acc = run.train_result.metrics.get("train_accuracy", float("nan"))
-        val_acc = run.infer_result.accuracy or float("nan")
-        auc = run.analysis_result.macro_auc or float("nan")
+        val_acc = run.infer_result.accuracy
+        if val_acc is None:
+            raise ValueError(f"Missing validation accuracy for iteration {run.iteration}.")
+        auc = run.analysis_result.macro_auc
+        auc_str = f"{auc:.4f}" if auc is not None else "nan"
         d = run.planner_decision
         change = "(baseline)" if run.iteration == 0 else "?"
         # the change shown on row i is what the PREVIOUS decision set up
@@ -95,17 +171,37 @@ async def main() -> int:
         if prev is not None:
             change = json.dumps(prev.updated_params)[:38]
         print(f"{run.iteration:>2} | {change:<38} | {tr_acc:.4f} | {val_acc:.4f} | "
-              f"{tr_acc - val_acc:.4f} | {auc:.4f}")
+              f"{tr_acc - val_acc:.4f} | {auc_str}")
         if d is not None:
             print(f"     decision: {d.action.value} {json.dumps(d.updated_params)}")
             print(f"     reasoning: {d.rationale[:220]}")
     print("=" * 78)
 
-    out = args.out_json or os.path.join(args.data_root, "experiment_loop_trajectory.json")
-    compact = state.model_dump(
-        mode="json",
-        exclude={"runs": {"__all__": {"infer_result": {"predictions", "probabilities", "true_labels"}}}},
-    )
+    compact = {
+        "include_diagnostics": args.planner_diagnostics,
+        **state.model_dump(
+            mode="json",
+            exclude={"runs": {"__all__": {"infer_result": {"predictions", "probabilities", "true_labels"}}}},
+        ),
+    }
+    if random_search:
+        compact.update(
+            strategy=strategy.name,
+            planner_seed=seed,
+            epochs_run=sum(run.train_result.epochs_run for run in state.runs),
+            wall_seconds=wall,
+        )
+    if tree_search:
+        strategy.finalize(state)
+        compact.update(
+            strategy=strategy.name,
+            planner_seed=seed,
+            tree_branching=branching,
+            tree_max_depth=max_depth,
+            epochs_run=sum(run.train_result.epochs_run for run in state.runs),
+            wall_seconds=wall,
+            tree=strategy.trace(),
+        )
     with open(out, "w") as fh:
         json.dump(compact, fh, indent=2)
     print(f"trajectory -> {out}")

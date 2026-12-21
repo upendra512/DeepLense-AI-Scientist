@@ -16,19 +16,27 @@ supports any claim about which architecture the search "converged on".
     .venv/bin/python scripts/run_budget_validity.py \\
         --data-root ~/GSoC/deeplense_data/model1 \\
         --train-dir train --val-dir val --epochs 25 \\
-        --out docs/broader_search/e4_budget_validity.json
+        --out /tmp/e4_budget_validity.json
 """
 
 from __future__ import annotations
 
 import argparse
-import glob
-import itertools
 import json
 import os
 import time
+from pathlib import Path
 
-import numpy as np
+from dlens.tools._rank_validity import kendall_tau_b
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+PUBLISHED_E4_ARTIFACTS = (
+    _REPO_ROOT / "docs" / "broader_search" / "e4_budget_validity.json",
+    _REPO_ROOT / "docs" / "broader_search" / "e4_shortlist_50ep.json",
+    _REPO_ROOT / "docs" / "broader_search" / "e4_rejected_10ep.json",
+    _REPO_ROOT / "docs" / "broader_search" / "e4_rejected_25ep.json",
+    _REPO_ROOT / "docs" / "broader_search" / "e4_rejected_50ep.json",
+)
 
 # The round-1 shortlist of the 2026-08-15 broadened search, with the validation
 # accuracy each reached at the 10-epoch budget. Specs are transcribed from the
@@ -57,23 +65,8 @@ REJECTED_NONCONV = [
 
 
 def _ref(root: str, classes: list[str]):
-    from dlens.schemas._downstream import DatasetRef
-    n = sum(len(glob.glob(os.path.join(root, f"{c}_*.npy"))) for c in classes)
-    sample = np.load(sorted(glob.glob(os.path.join(root, f"{classes[0]}_*.npy")))[0])
-    return DatasetRef(root=root, class_names=classes, image_shape=tuple(sample.shape),
-                      num_samples=n)
-
-
-def kendall_tau(a: list[float], b: list[float]) -> float:
-    c = d = 0
-    for i, j in itertools.combinations(range(len(a)), 2):
-        s = (a[i] - a[j]) * (b[i] - b[j])
-        if s > 0:
-            c += 1
-        elif s < 0:
-            d += 1
-    n = len(a)
-    return (c - d) / (0.5 * n * (n - 1)) if n > 1 else float("nan")
+    from dlens.tools._training import build_dataset_ref
+    return build_dataset_ref(root, classes)
 
 
 def main() -> int:
@@ -86,16 +79,27 @@ def main() -> int:
     p.add_argument("--set", choices=["shortlist", "rejected"], default="shortlist")
     p.add_argument("--out", required=True)
     args = p.parse_args()
+    out_resolved = Path(args.out).expanduser().resolve()
+    for protected in PUBLISHED_E4_ARTIFACTS:
+        if out_resolved == protected.resolve():
+            p.error(
+                f"argument --out: refusing to overwrite the published E4 artifact "
+                f"{protected}; pass a separate output path"
+            )
 
     from dlens.agents._architecture_search import _params_m
     from dlens.schemas._model_design import ArchitectureSpec, TrainingConfig
     from dlens.tools._analysis import compute_analysis
     from dlens.tools._torch_backends import TorchInferBackend, TorchTrainBackend
+    from dlens.tools._training import require_distinct_dirs
 
     root = os.path.expanduser(args.data_root)
     classes = [c.strip() for c in args.classes.split(",")]
-    train_ref = _ref(os.path.join(root, args.train_dir), classes)
-    val_ref = _ref(os.path.join(root, args.val_dir), classes)
+    train_path = os.path.join(root, args.train_dir)
+    val_path = os.path.join(root, args.val_dir)
+    require_distinct_dirs(p, "--train-dir", train_path, "--val-dir", val_path)
+    train_ref = _ref(train_path, classes)
+    val_ref = _ref(val_path, classes)
 
     # This branch predates the multi-seed backend: training is seeded internally
     # with torch.manual_seed(0), which is exactly what the search itself used, so
@@ -126,7 +130,7 @@ def main() -> int:
         ar = compute_analysis(ir, val_ref.class_names)
         dt = round(time.monotonic() - t0, 1)
         train_acc = float(tr.metrics.get("train_accuracy", float("nan")))
-        val_acc = float(ir.accuracy or float("nan"))
+        val_acc = float("nan") if ir.accuracy is None else float(ir.accuracy)
         row = {
             "name": name, "family": family, "params_m": _params_m(spec),
             "short_val_accuracy": short_val, "short_train_seconds": short_s,
@@ -159,7 +163,7 @@ def main() -> int:
     out["comparison"] = {
         "short_budget_ranking": short_rank,
         "full_budget_ranking": full_rank,
-        "kendall_tau": round(kendall_tau(s, f), 4),
+        "kendall_tau": round(kendall_tau_b(s, f), 4),
         "winner_preserved": short_rank[0] == full_rank[0],
         "mean_delta_convolutional": (
             round(sum(r["delta"] for r in conv) / len(conv), 4) if conv else None),

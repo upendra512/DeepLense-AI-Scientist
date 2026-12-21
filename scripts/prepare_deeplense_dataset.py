@@ -15,6 +15,7 @@ import argparse
 import glob
 import os
 import random
+from fractions import Fraction
 from pathlib import Path
 
 
@@ -27,13 +28,15 @@ def main() -> None:
     p.add_argument("--classes", required=True, help="Comma-separated class names.")
     p.add_argument("--val-frac", type=float, default=0.2)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--dry-run", action="store_true",
+                   help="Preview split counts and output path status without creating files.")
     args = p.parse_args()
 
     rng = random.Random(args.seed)
     out = Path(args.out)
     if not 0 <= args.val_frac <= 1:
         p.error("--val-frac must be between 0 and 1")
-    classes = args.classes.split(",")
+    classes = [c.strip() for c in args.classes.split(",")]
     if len(set(classes)) != len(classes) or any(
         not c or Path(c).name != c for c in classes
     ):
@@ -41,13 +44,39 @@ def main() -> None:
     links = []
     membership = {}
     counts = []
+    planned = []
+    invalid = []
 
     for cls in classes:
-        files = sorted(glob.glob(os.path.join(args.src, f"{glob.escape(cls)}_*.npy")))
+        cls_prefix = os.path.normcase(f"{cls}_")
+        longer_prefixes = tuple(
+            os.path.normcase(f"{other}_")
+            for other in classes
+            if os.path.normcase(other).startswith(cls_prefix)
+        )
+        files = sorted(
+            fp
+            for fp in glob.glob(
+                os.path.join(glob.escape(args.src), f"{glob.escape(cls)}_*.npy")
+            )
+            if not os.path.normcase(os.path.basename(fp)).startswith(longer_prefixes)
+        )
         if not files:
-            raise SystemExit(f"No files for class {cls!r} under {args.src}")
+            invalid.append(f"No files for class {cls!r} under {args.src}")
+            continue
         rng.shuffle(files)
-        n_val = int(len(files) * args.val_frac)
+        # Exact decimal maths: 100 * 0.29 is 28.999999999999996 as a float.
+        n_val = int(len(files) * Fraction(str(args.val_frac)))
+        n_train = len(files) - n_val
+        planned.append((cls, files, n_val))
+        counts.append((cls, n_train, n_val))
+        if n_train == 0 or n_val == 0:
+            invalid.append(f"{cls!r}: {n_train} train / {n_val} val")
+
+    if invalid:
+        p.error("cannot create train/validation split: " + "; ".join(invalid))
+
+    for cls, files, n_val in planned:
         for split, chunk in (("val", files[:n_val]), ("train", files[n_val:])):
             for i, fp in enumerate(chunk):
                 stat = os.stat(fp)
@@ -55,20 +84,26 @@ def main() -> None:
                 if membership.setdefault(identity, split) != split:
                     p.error(f"{fp} would appear in both train and val")
                 links.append((fp, out / split / f"{cls}_{i:05d}.npy"))
-        counts.append((cls, len(files) - n_val, n_val))
 
-    # Reserve the directory before creating either split, including on concurrent runs.
-    try:
-        out.mkdir(parents=True)
-    except FileExistsError:
-        p.error(f"{out} already exists; choose a fresh output directory")
-    for split in ("train", "val"):
-        (out / split).mkdir()
-    for source, destination in links:
-        os.link(source, destination)
+    if not args.dry_run:
+        # Reserve the directory before creating either split, including on concurrent runs.
+        try:
+            out.mkdir(parents=True)
+        except FileExistsError:
+            p.error(f"{out} already exists; choose a fresh output directory")
+        for split in ("train", "val"):
+            (out / split).mkdir()
+        for source, destination in links:
+            os.link(source, destination)
+
     for cls, train, val in counts:
         print(f"{cls}: {train} train / {val} val")
-    print(f"done -> {args.out}/train  {args.out}/val")
+
+    if args.dry_run:
+        out_status = "already exists" if os.path.lexists(out) else "does not exist"
+        print(f"dry run: output path {out} {out_status}")
+    else:
+        print(f"done -> {args.out}/train  {args.out}/val")
 
 
 if __name__ == "__main__":

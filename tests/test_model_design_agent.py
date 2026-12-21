@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+from pydantic import ValidationError
+
 from dlens.agents._model_design import ModelDesignAgent, ModelDesignReport
 from dlens.agents._scripted_model_design import make_scripted_model_design_model
 from dlens.schemas._model_design import (
@@ -16,13 +19,13 @@ from dlens.schemas._simulation import SimConfig, SimOutput, SubstructureType
 from dlens.tools._model_design import recommend_baseline
 
 
-def _sim_output(sub: SubstructureType, n: int = 10) -> SimOutput:
+def _sim_output(sub: SubstructureType, n: int = 10, image_shape: tuple[int, int] = (64, 64)) -> SimOutput:
     return SimOutput(
         run_id=f"r_{sub.value}",
         config=SimConfig(substructure_type=sub, axion_mass=1e-23 if sub == SubstructureType.VORTEX else None,
                          z_source=1.5),
         num_generated=n,
-        image_shape=(64, 64),
+        image_shape=image_shape,
         pixel_value_range=(0.0, 4.0),
         timestamp="2026-06-06T00:00:00+00:00",
         output_dir=f"sim/{sub.value}",
@@ -55,6 +58,105 @@ def test_characteristics_bridge_from_sim_outputs():
     assert ch.image_shape == (64, 64)
     assert ch.num_classes == 3
     assert ch.num_samples == 30
+
+
+def test_characteristics_from_sim_outputs_equal_shapes() -> None:
+    b1 = _sim_output(SubstructureType.NO_SUBSTRUCTURE, n=4, image_shape=(150, 150))
+    b2 = _sim_output(SubstructureType.CDM, n=6, image_shape=(150, 150))
+
+    ch = characteristics_from_sim_outputs([b1, b2])
+
+    assert ch.image_shape == (150, 150)
+    assert ch.num_classes == 2
+    assert ch.num_samples == 10
+    assert "classes=['cdm', 'no_sub']" in ch.notes
+
+
+@pytest.mark.parametrize(
+    "first_shape, second_shape",
+    [
+        ((64, 64), (150, 150)),
+        ((150, 150), (64, 64)),
+    ],
+)
+def test_characteristics_from_sim_outputs_mismatched_shapes_both_orders(
+    first_shape: tuple[int, int],
+    second_shape: tuple[int, int],
+) -> None:
+    b1 = _sim_output(SubstructureType.NO_SUBSTRUCTURE, n=2, image_shape=first_shape)
+    b2 = _sim_output(SubstructureType.CDM, n=2, image_shape=second_shape)
+
+    with pytest.raises(ValueError) as exc_info:
+        characteristics_from_sim_outputs([b1, b2])
+
+    msg = str(exc_info.value)
+    assert "(64, 64)" in msg
+    assert "(150, 150)" in msg
+
+
+def _error_locs(exc: ValidationError) -> set[str]:
+    return {".".join(str(p) for p in e["loc"]) for e in exc.errors()}
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"image_shape": (1, 1)},
+        {"image_shape": (4096, 4096)},
+        {"image_shape": (1, 4096)},
+        {"image_shape": (64, 64), "channels": 1},
+        {"image_shape": (64, 64), "channels": 64},
+        {"image_shape": (64, 64), "num_classes": 1},
+        {"image_shape": (64, 64), "num_classes": 1000},
+        {"image_shape": (64, 64), "num_classes": None},
+        {"image_shape": (64, 64), "num_samples": 0},
+        {"image_shape": (64, 64), "num_samples": None},
+    ],
+)
+def test_dataset_characteristics_accepts_range_ends(kwargs: dict) -> None:
+    ch = DatasetCharacteristics(**kwargs)
+    # Anything the input schema accepts must be turnable into an ArchitectureSpec.
+    rec = recommend_baseline(ch)
+    assert rec["architecture"]["input_shape"] == list(ch.image_shape)
+
+
+@pytest.mark.parametrize(
+    "kwargs, field",
+    [
+        ({"image_shape": (0, 64)}, "image_shape"),
+        ({"image_shape": (64, 0)}, "image_shape"),
+        ({"image_shape": (4097, 64)}, "image_shape"),
+        ({"image_shape": (64, 4097)}, "image_shape"),
+        ({"image_shape": (-1, -1)}, "image_shape"),
+        ({"image_shape": (64, 64), "channels": 0}, "channels"),
+        ({"image_shape": (64, 64), "channels": 65}, "channels"),
+        ({"image_shape": (64, 64), "channels": 128}, "channels"),
+        ({"image_shape": (64, 64), "num_classes": 0}, "num_classes"),
+        ({"image_shape": (64, 64), "num_classes": 1001}, "num_classes"),
+        ({"image_shape": (64, 64), "num_samples": -1}, "num_samples"),
+        ({"image_shape": (64, 64), "num_samples": -10}, "num_samples"),
+    ],
+)
+def test_dataset_characteristics_rejects_out_of_range(kwargs: dict, field: str) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        DatasetCharacteristics(**kwargs)
+
+    locs = _error_locs(exc_info.value)
+    # The error names the field the caller set, never ArchitectureSpec's input_shape.
+    assert any(loc.split(".")[0] == field for loc in locs)
+    assert not any(loc.startswith("input_shape") for loc in locs)
+
+
+def test_recommend_baseline_corner_cases() -> None:
+    tiny = recommend_baseline(DatasetCharacteristics(image_shape=(1, 1)))
+    assert tiny["architecture"]["name"] == "resnet18"
+
+    big = recommend_baseline(
+        DatasetCharacteristics(image_shape=(4096, 4096), channels=64, num_classes=1000)
+    )
+    assert big["architecture"]["name"] == "resnet34"
+    assert big["architecture"]["channels"] == 64
+    assert big["architecture"]["num_classes"] == 1000
 
 
 def test_agent_designs_model_offline():

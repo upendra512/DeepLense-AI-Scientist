@@ -10,9 +10,10 @@ Planner will consume — only the *types* live here; no planning logic.
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from dlens.schemas._downstream import AnalysisResult, InferResult, TrainResult
 from dlens.schemas._model_design import ArchitectureSpec, TrainingConfig
@@ -37,6 +38,26 @@ class PlannerDecision(BaseModel):
     updated_params: dict[str, Any] = Field(
         default_factory=dict, description="Parameter overrides for the next stage."
     )
+    source: SkipJsonSchema[Literal["planner", "loop_guard", "random_search", "tree_search"]] = Field(
+        default="planner",
+        description="Component that generated the effective decision.",
+    )
+    planner_decision: SkipJsonSchema[Optional[PlannerDecision]] = Field(
+        default=None, description="Original planner decision preserved when overridden."
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def infer_legacy_source(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "source" not in data:
+            rationale = data.get("rationale")
+            source = (
+                "loop_guard"
+                if isinstance(rationale, str) and rationale.startswith("[loop guard]")
+                else "planner"
+            )
+            return {**data, "source": source}
+        return data
 
 
 class ExperimentRun(BaseModel):
@@ -51,6 +72,23 @@ class ExperimentRun(BaseModel):
     infer_result: Optional[InferResult] = None
     analysis_result: Optional[AnalysisResult] = None
     planner_decision: Optional[PlannerDecision] = None
+    shadow_planner_decision: Optional[PlannerDecision] = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description="Unapplied recommendation from an opt-in shadow planner call.",
+    )
+    shadow_guard_kind: Optional[
+        Literal["gap_closed", "patience", "iteration_budget"]
+    ] = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description="Pre-planner guard kind for an eligible shadow planner attempt.",
+    )
+    shadow_planner_error: Optional[str] = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description="Bounded failure category when a shadow planner call fails.",
+    )
 
 
 class ExperimentState(BaseModel):

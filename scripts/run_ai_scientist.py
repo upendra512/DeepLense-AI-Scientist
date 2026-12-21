@@ -10,34 +10,36 @@ Every phase is timed; output is sectioned for the demo recording.
 
     OPENAI_API_KEY=... uv run python scripts/run_ai_scientist.py \
         --data-root ~/GSoC/deeplense_data/model1
+
+Phase B's planner can run on an open-weight model you serve yourself (issue #494,
+milestone 2). Phase A, and the default, stay on the hosted model:
+
+    uv run python scripts/run_ai_scientist.py --data-root ~/GSoC/deeplense_data/model1 \
+        --planner-provider ollama --planner-model qwen3:8b
+
+The planner keeps the typed PlannerDecision output and the existing retries. If the
+local model still cannot produce a valid decision, the run fails rather than
+falling back to the hosted model.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import glob
 import json
 import os
 import time
 
-import numpy as np
-
 from dlens.agents._architecture_search import ArchitectureGenerator, ArchitectureJudge, ArchitectureSearch
 from dlens.agents._experiment_loop import ExperimentLoop, best_run_by_val_accuracy
 from dlens.agents._experiment_planner import ExperimentPlanner, ReActPlannerStrategy
-from dlens.config import DEFAULT_LLM, build_llm
-from dlens.schemas._downstream import DatasetRef
+from dlens.config import DEFAULT_LLM, OPEN_WEIGHT_PROVIDERS, _llm_model_id, build_llm
 from dlens.schemas._model_design import TrainingConfig
 from dlens.tools._torch_backends import TorchInferBackend, TorchTrainBackend
+from dlens.tools._training import build_dataset_ref as _ref
+from dlens.tools._training import require_distinct_dirs
 
 RULE = "=" * 78
-
-
-def _ref(root: str, classes: list[str]) -> DatasetRef:
-    n = sum(len(glob.glob(os.path.join(root, f"{c}_*.npy"))) for c in classes)
-    sample = np.load(sorted(glob.glob(os.path.join(root, f"{classes[0]}_*.npy")))[0])
-    return DatasetRef(root=root, class_names=classes, image_shape=tuple(sample.shape), num_samples=n)
 
 
 async def main() -> int:
@@ -47,6 +49,24 @@ async def main() -> int:
     p.add_argument("--val-dir", default="val")
     p.add_argument("--classes", default="no_sub,cdm,axion")
     p.add_argument("--llm", default=None, help=f"LLM id (default env DLENS_LLM or {DEFAULT_LLM})")
+    p.add_argument(
+        "--planner-provider",
+        choices=OPEN_WEIGHT_PROVIDERS,
+        default=None,
+        help="Serve Phase B's planner from an open-weight model on this provider "
+        f"({' | '.join(OPEN_WEIGHT_PROVIDERS)}). Phase A and the default stay hosted.",
+    )
+    p.add_argument(
+        "--planner-model",
+        default=None,
+        help="Planner model id/tag (default: the provider's, e.g. qwen3:8b for ollama).",
+    )
+    p.add_argument(
+        "--planner-port",
+        default=None,
+        help="Port of the planner's local server (default: the provider's port; "
+        "not used with openai_compatible, which takes a base URL).",
+    )
     p.add_argument("--num-candidates", type=int, default=10)
     p.add_argument("--top-k", type=int, default=4)
     p.add_argument("--rounds", type=int, default=2, help="Search rounds (1 = no refinement).")
@@ -56,14 +76,52 @@ async def main() -> int:
     p.add_argument("--tune-iterations", type=int, default=4)
     p.add_argument("--out-json", default=None)
     args = p.parse_args()
-    if args.top_k < 1:
-        p.error("--top-k must be >= 1")
+    classes = [c.strip() for c in args.classes.split(",")]
+    if not all(classes) or len(set(classes)) != len(classes):
+        p.error("--classes must contain unique, nonempty class names")
 
-    classes = args.classes.split(",")
-    train_ref = _ref(os.path.join(args.data_root, args.train_dir), classes)
-    val_ref = _ref(os.path.join(args.data_root, args.val_dir), classes)
+    for flag, val in (
+        ("--top-k", args.top_k),
+        ("--num-candidates", args.num_candidates),
+        ("--rounds", args.rounds),
+        ("--candidate-epochs", args.candidate_epochs),
+        ("--tune-epochs", args.tune_epochs),
+        ("--tune-iterations", args.tune_iterations),
+    ):
+        if val < 1:
+            p.error(f"{flag} must be >= 1")
+    if args.planner_provider is None and (args.planner_model or args.planner_port):
+        p.error("--planner-model and --planner-port require --planner-provider")
+    if args.planner_provider == "openai_compatible" and args.planner_port:
+        p.error(
+            "--planner-port does not apply to --planner-provider openai_compatible; "
+            "set the gateway address with DLENS_MODEL_BASE_URL instead"
+        )
+
+    out = args.out_json or os.path.join(args.data_root, "ai_scientist_run.json")
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+
+    train_path = os.path.join(args.data_root, args.train_dir)
+    val_path = os.path.join(args.data_root, args.val_dir)
+    require_distinct_dirs(p, "--train-dir", train_path, "--val-dir", val_path)
+
+    train_ref = _ref(train_path, classes)
+    val_ref = _ref(val_path, classes)
     llm = build_llm(args.llm)
-    llm_id = args.llm or os.getenv("DLENS_LLM") or DEFAULT_LLM
+    llm_id = _llm_model_id(args.llm)
+    # Phase B's planner can run on an open-weight model (opt-in); everything else,
+    # including Phase A, stays on the hosted model above. There is no fallback: an
+    # unparseable decision from the local model fails the run.
+    planner_llm = (
+        build_llm(args.planner_model, provider=args.planner_provider, port=args.planner_port)
+        if args.planner_provider
+        else llm
+    )
+    planner_label = (
+        f"{args.planner_provider}:{getattr(planner_llm, 'model_name', '') or 'default'}"
+        if args.planner_provider
+        else llm_id
+    )
 
     task = (
         f"Task: {len(classes)}-class image classification of simulated strong "
@@ -76,8 +134,9 @@ async def main() -> int:
 
     print(RULE)
     print("  AI SCIENTIST — architecture tree search + closed-loop tuning")
-    print(f"  llm={llm_id} | data={train_ref.num_samples} train / {val_ref.num_samples} val "
-          f"| {train_ref.image_shape}px")
+    planner_note = f" | planner={planner_label}" if args.planner_provider else ""
+    print(f"  llm={llm_id}{planner_note} | data={train_ref.num_samples} train / "
+          f"{val_ref.num_samples} val | {train_ref.image_shape}px")
     print(RULE, flush=True)
 
     train_backend = TorchTrainBackend(output_root=os.path.join(args.data_root, "search_runs"))
@@ -105,9 +164,11 @@ async def main() -> int:
 
     # ---------------- Phase B: closed-loop tuning ----------------
     print(f"\n{RULE}\n  PHASE B — CLOSED-LOOP HYPERPARAMETER TUNING (ReAct)\n{RULE}", flush=True)
+    if args.planner_provider:
+        print(f"  planner model: {planner_label} (no fallback to the hosted model)", flush=True)
     tB = time.monotonic()
     loop = ExperimentLoop(
-        strategy=ReActPlannerStrategy(ExperimentPlanner(model=llm)),
+        strategy=ReActPlannerStrategy(ExperimentPlanner(model=planner_llm)),
         train_backend=train_backend,
         infer_backend=infer_backend,
     )
@@ -135,7 +196,6 @@ async def main() -> int:
             "cannot select a best run."
         )
     best_train = best.train_result.metrics.get("train_accuracy", float("nan"))
-    best_val = best.infer_result.accuracy or float("nan")
     print(f"\n{RULE}\n  SUMMARY\n{RULE}")
     print(f"  winner architecture : {result.winner.name} "
           f"(family={result.winner.family.value}, depths={result.winner.depths}, "
@@ -143,11 +203,14 @@ async def main() -> int:
     print("  tuning trajectory   :")
     for r in state.runs:
         t = r.train_result.metrics.get("train_accuracy", float("nan"))
-        v = r.infer_result.accuracy if r.infer_result.accuracy is not None else float("nan")
+        v = r.infer_result.accuracy
+        if v is None:
+            raise ValueError(f"Missing validation accuracy for iteration {r.iteration}.")
         auc_r = r.analysis_result.macro_auc
         auc_s = f"{auc_r:.4f}" if auc_r is not None else "n/a"
         print(f"      it{r.iteration}: train={t:.4f} val={v:.4f} gap={t - v:+.4f} "
               f"auc={auc_s}{'   <- best' if r is best else ''}")
+    best_val = best.infer_result.accuracy
     best_auc = best.analysis_result.macro_auc
     print(f"  best (tuned)        : it{best.iteration} train={best_train:.4f} "
           f"val={best_val:.4f} gap={best_train - best_val:.4f} "
@@ -167,6 +230,13 @@ async def main() -> int:
         "runtime_s": {"phase_a": round(phase_a, 1), "phase_b": round(phase_b, 1),
                       "total": round(phase_a + phase_b, 1)},
     }
+    # Only an opted-in run records the planner model, so a default run's JSON
+    # stays byte-identical to earlier releases.
+    if args.planner_provider:
+        payload["planner"] = {
+            "provider": args.planner_provider,
+            "model": getattr(planner_llm, "model_name", None) or "",
+        }
     with open(out, "w") as fh:
         json.dump(payload, fh, indent=2)
     print(f"  full log -> {out}")

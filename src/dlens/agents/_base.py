@@ -1,13 +1,12 @@
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, AgentRunResultEvent, AgentStreamEvent
 from pydantic_ai.messages import (
-    PartDeltaEvent,
-    PartStartEvent,
-    ThinkingPartDelta,
-    TextPartDelta,
-    ToolCallPartDelta,
-    PartEndEvent,
+    BaseToolCallPart,
     FinalResultEvent,
+    PartEndEvent,
+    PartStartEvent,
+    TextPart,
+    ThinkingPart,
 )
 from typing import Optional, Any, Callable, AsyncIterator
 import textwrap
@@ -138,10 +137,6 @@ class DLensBaseAgent:
         Stream Format (From Pydantic AI Docs):
         ModelResponseStreamEvent = [PartStartEvent | PartDeltaEvent | PartEndEvent | FinalResultEvent]
         """
-        thinking_buffer = []
-        text_buffer = []
-        tool_buffer = []
-        current_tool_name = None
         last_event = None
         result = None
 
@@ -161,31 +156,22 @@ class DLensBaseAgent:
             # Stream through all events
             if isinstance(event, PartStartEvent):
                 logger.info(f"[STARTED] {event.part.__class__.__name__}\n")
-                if hasattr(event.part, "tool_name"):
-                    current_tool_name = event.part.tool_name
-
-            if isinstance(event, PartDeltaEvent):
-                if isinstance(event.delta, ThinkingPartDelta):
-                    thinking_buffer.append(event.delta.content_delta)
-                elif isinstance(event.delta, TextPartDelta):
-                    text_buffer.append(event.delta.content_delta)
-                elif isinstance(event.delta, ToolCallPartDelta):
-                    tool_buffer.append(event.delta.args_delta)
 
             if isinstance(event, PartEndEvent):
-                if thinking_buffer:
-                    logger.info(f"[THINKING]\n{''.join(thinking_buffer)}\n")
-                    thinking_buffer = []
-                if text_buffer:
-                    logger.info(f"[TEXT]\n{''.join(text_buffer)}\n")
-                    text_buffer = []
-                if tool_buffer:
-                    args_str = "".join(tool_buffer)
-                    logger.info(f"[TOOL CALL INVOKED]\nTool: {current_tool_name}\n")
+                if isinstance(event.part, ThinkingPart):
+                    if event.part.content:
+                        logger.info(f"[THINKING]\n{event.part.content}\n")
+                elif isinstance(event.part, TextPart):
+                    if event.part.content:
+                        logger.info(f"[TEXT]\n{event.part.content}\n")
+                elif isinstance(event.part, BaseToolCallPart):
+                    logger.info(
+                        f"[TOOL CALL INVOKED]\nTool: {event.part.tool_name}\n"
+                    )
                     if self.config.debug:
-                        logger.info(f"[TOOL CALL ARGUMENTS] {args_str}\n")
-                    tool_buffer = []
-                    current_tool_name = None
+                        logger.info(
+                            f"[TOOL CALL ARGUMENTS] {event.part.args_as_json_str()}\n"
+                        )
 
             # Capture the final result
             if isinstance(event, FinalResultEvent):
@@ -244,6 +230,18 @@ class DLensConversationalAgent(DLensBaseAgent):
         """Create a new conversation session."""
         return self._session_store.create_session()
 
+    def _resolve_message_history(
+        self, session_id: Optional[str], kwargs: dict[str, Any]
+    ) -> Any:
+        if session_id:
+            if "message_history" in kwargs:
+                raise ValueError(
+                    "Cannot pass 'message_history' together with 'session_id'; "
+                    "the session supplies the history."
+                )
+            return self._session_store.get_history(session_id)
+        return kwargs.pop("message_history", None)
+
     async def arun(
         self,
         query: str | InputSchema,
@@ -265,21 +263,41 @@ class DLensConversationalAgent(DLensBaseAgent):
         else:
             query = str(query)
 
-        # Get conversation history if session provided
-        message_history = []
-        if session_id:
-            message_history = self._session_store.get_history(session_id)
+        message_history = self._resolve_message_history(session_id, kwargs)
 
-        # Run with history
         result = await self._agent.run(
             query, deps=deps, message_history=message_history, **kwargs
         )
 
-        # Store new messages if session provided
         if session_id:
             self._session_store.add_messages(session_id, result.new_messages())
 
         return result
+
+    async def _arun_stream_events(
+        self,
+        query: str | InputSchema,
+        *,
+        session_id: Optional[str] = None,
+        deps: Any | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[AgentStreamEvent | AgentRunResultEvent]:
+        if isinstance(query, InputSchema):
+            query = query.model_dump_json()
+        else:
+            query = str(query)
+
+        message_history = self._resolve_message_history(session_id, kwargs)
+
+        async with self._agent.run_stream_events(
+            query, deps=deps, message_history=message_history, **kwargs
+        ) as events:
+            async for event in events:
+                if session_id and isinstance(event, AgentRunResultEvent):
+                    self._session_store.add_messages(
+                        session_id, event.result.new_messages()
+                    )
+                yield event
 
     def clear_session(self, session_id: str) -> None:
         """Clear conversation history for a session."""
