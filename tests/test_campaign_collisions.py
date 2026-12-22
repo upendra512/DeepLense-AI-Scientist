@@ -58,6 +58,9 @@ def test_reproduce_replacement(monkeypatch, tmp_path, tag, targets, mode):
     if tag:
         (base / "README.md").write_bytes(b"parent")
     assert _run(monkeypatch, base, tag, mode) == 0
+    manifest = json.loads((root / "manifest.json").read_bytes())
+    assert manifest["protocol"]["skip_a"] == (mode == "b")
+    assert manifest["protocol"]["skip_b"] == (mode == "a")
     assert (root / "README.md").read_text(encoding="utf-8") == script.MANIFEST_README
     for experiment in ("a", "b"):
         rows = json.loads((root / f"experiment_{experiment}_full.json").read_bytes())
