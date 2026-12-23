@@ -417,3 +417,72 @@ def test_duplicate_test_evaluation_is_rejected_within_campaign(
     script.evaluate_on_test("run-1", "weights.pt", "test", ["a", "b"])
     with pytest.raises(AssertionError, match="already evaluated once"):
         script.evaluate_on_test("run-1", "weights.pt", "test", ["a", "b"])
+
+
+@pytest.mark.parametrize("tag", ["", "trial"])
+@pytest.mark.parametrize(
+    "flags,na,nb",
+    [
+        (["--skip-a", "--skip-b"], 0, 0),
+        (["--skip-b", "--skip-a"], 0, 0),
+        (["--skip-b"], 2, 0),
+        (["--skip-a"], 0, 1),
+        ([], 2, 1),
+    ],
+)
+def test_observe_campaign_selection(monkeypatch, tmp_path, capsys, tag, flags, na, nb):
+    """Fork-only reproduction of current behavior, not proposed requirements."""
+    from scripts import run_multi_seed as script
+
+    _install_fake_backends(monkeypatch, script)
+    class FakeArchitectureSearch:
+        def __init__(self, **kwargs):
+            pass
+
+        async def search(self, **kwargs):
+            winner = script.spec_of(
+                script.CNN_MEDIUM_S4, kwargs["train_ref"].image_shape, 3
+            )
+            return SimpleNamespace(
+                winner=winner,
+                winner_eval=SimpleNamespace(params_m=0.1, val_accuracy=0.8),
+                proposed=[winner],
+                model_dump=lambda mode="json": {},
+            )
+
+    monkeypatch.setattr(script, "ArchitectureGenerator", lambda **kwargs: None)
+    monkeypatch.setattr(script, "ArchitectureJudge", lambda **kwargs: None)
+    monkeypatch.setattr(script, "ArchitectureSearch", FakeArchitectureSearch)
+
+    root = tmp_path / "campaign"
+    dest = root / tag
+    argv = [
+        "run_multi_seed.py", "--data-root", "unused", "--test-root", "held-out",
+        "--artifact-root", str(root), "--seeds", "7", "--pipeline-runs", "1",
+    ]
+    if tag:
+        argv.extend(["--tag", tag])
+    monkeypatch.setattr(sys, "argv", argv + flags)
+    assert asyncio.run(script.main()) == 0
+    assert "DONE" in capsys.readouterr().out
+    manifest = json.loads((dest / "manifest.json").read_text())
+    assert manifest["test_evaluations"] == na + nb
+    for key, count in (("experiment_a", na), ("experiment_b", nb)):
+        assert len(manifest[key]) == count
+        assert len(json.loads((dest / f"{key}_full.json").read_text())) == count
+    if na + nb:
+        return
+    assert manifest["protocol"]["skip_a"] and manifest["protocol"]["skip_b"]
+    assert {p.name for p in dest.iterdir()} == {
+        "README.md", "manifest.json", "seed_summary.json",
+        "experiment_a_full.json", "experiment_b_full.json",
+    }
+    summary = json.loads((dest / "seed_summary.json").read_text())
+    assert "experiment_a" in summary and "experiment_b" in summary
+    saved = {p.name: p.read_bytes() for p in dest.iterdir()}
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as exc:
+        asyncio.run(script.main())
+    assert exc.value.code == 2
+    assert "Refusing to overwrite" in capsys.readouterr().err
+    assert saved == {p.name: p.read_bytes() for p in dest.iterdir()}
