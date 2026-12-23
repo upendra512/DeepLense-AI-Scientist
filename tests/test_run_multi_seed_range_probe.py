@@ -41,7 +41,7 @@ def test_out_of_range_seed_leaves_partial_campaign(monkeypatch, tmp_path, capsys
         "--skip-b", "--tune-epochs", "1", "--tune-iterations", "1",
     ]
     monkeypatch.setattr(sys, "argv", args + ["--seeds", str(seed)])
-    with pytest.raises((RuntimeError, OverflowError), match="[Oo]verflow"):
+    with pytest.raises(ValueError, match="Overflow when unpacking long long"):
         asyncio.run(script.main())
     run_dirs = list((root / "experiment_a").iterdir())
     assert len(run_dirs) == 1
