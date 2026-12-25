@@ -49,7 +49,7 @@ from dlens.agents._experiment_loop import ExperimentLoop, best_run_by_val_accura
 from dlens.agents._experiment_planner import ExperimentPlanner, ReActPlannerStrategy
 from dlens.config import _llm_model_id, build_llm
 from dlens.schemas._downstream import DatasetRef
-from dlens.schemas._model_design import ArchFamily, ArchitectureSpec, TrainingConfig
+from dlens.schemas._model_design import MAX_EPOCHS, ArchFamily, ArchitectureSpec, TrainingConfig
 from dlens.tools._analysis import compute_analysis
 from dlens.tools._seed_intervals import MIN_N_FOR_INTERVAL, SEED_METRICS, summarize_seeds
 from dlens.tools._torch_backends import _device, TorchInferBackend, TorchTrainBackend
@@ -586,13 +586,24 @@ async def main() -> int:
     ):
         if val < 1:
             p.error(f"{flag} must be >= 1")
-    args.seeds = [int(s) for s in args.seeds.split(",") if s.strip() != ""]
+    for flag, val in (
+        ("--candidate-epochs", args.candidate_epochs),
+        ("--tune-epochs", args.tune_epochs),
+    ):
+        if val > MAX_EPOCHS:
+            p.error(f"{flag} must be <= {MAX_EPOCHS} (the TrainingConfig limit), got {val}")
+    try:
+        args.seeds = [int(s) for s in args.seeds.split(",") if s.strip() != ""]
+    except ValueError:
+        p.error("--seeds requires comma-separated integers")
     if not args.seeds:
         p.error("--seeds must contain at least one seed")
     if any(s < 0 for s in args.seeds):
         p.error("--seeds must contain only non-negative integers")
     if len(set(args.seeds)) != len(args.seeds):
         p.error("--seeds must contain unique integers")
+    if any(s >= 2**64 for s in args.seeds):
+        p.error("--seeds requires distinct unsigned 64-bit integers")
 
     train_path = os.path.join(args.data_root, args.train_dir)
     val_path = os.path.join(args.data_root, args.val_dir)
